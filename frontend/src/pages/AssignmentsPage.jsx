@@ -9,6 +9,10 @@ import {
 import { format, isToday, isThisWeek, parseISO } from 'date-fns';
 import api from '../lib/api';
 import { useToast } from '../components/common/Toast';
+import { saveAssignmentOffline, deleteAssignmentOffline, tempId } from '../lib/offlineHelpers';
+import { triggerSync } from '../lib/syncManager';
+import { offlineQuery } from '../lib/offlineQuery';
+import db from '../lib/db';
 
 // ─── Constants & Colors ───────────────────────────────────────────────────────
 const SUBJECT_STYLING = {
@@ -222,32 +226,64 @@ export default function AssignmentsPage() {
     // ── Queries and Mutations ──
     const { data: assignmentsData, isLoading: tasksLoading } = useQuery({
         queryKey: ['assignments'],
-        queryFn: () => api.get('/assignments').then(r => r.data.assignments),
+        queryFn: offlineQuery('/assignments', db.assignments, r => r.data.assignments),
     });
 
     const { data: subjects = [] } = useQuery({
         queryKey: ['subjects'],
-        queryFn: () => api.get('/subjects').then(r => r.data.subjects || r.data),
+        queryFn: offlineQuery('/subjects', db.subjects, r => r.data.subjects || r.data),
     });
 
+    // ── Local-first strategy (same as FocusPage) ──────────────────────────────────
+    const _localWrite = (fn) =>
+        Promise.race([
+            fn().then(() => ({ ok: true })),
+            new Promise(resolve => setTimeout(() => resolve({ ok: false, timedOut: true }), 4000)),
+        ]);
+
     const saveMutation = useMutation({
-        mutationFn: (data) => data._id 
-            ? api.put(`/assignments/${data._id}`, data)
-            : api.post('/assignments', data),
-        onSuccess: () => {
-            queryClient.invalidateQueries({ queryKey: ['assignments'] });
+        mutationFn: async (data) => {
+            const cid = !data._id ? tempId() : undefined;
+            const write = await _localWrite(() => saveAssignmentOffline(data, cid));
+            if (!write.ok) throw new Error('Could not save locally — storage may be unavailable');
+            return { ...data, _id: cid || data._id, _local: true };
+        },
+        onSuccess: (result) => {
+            queryClient.setQueryData(['assignments'], (old) => {
+                if (!old) return [result];
+                const exists = old.find(a => a._id === result._id);
+                return exists
+                    ? old.map(a => a._id === result._id ? { ...a, ...result } : a)
+                    : [result, ...old];
+            });
+            showToast('Saved — syncing in background', 'info');
+            closeModal();
+            triggerSync();
+        },
+        onError: (err) => {
+            showToast(err.message || 'Failed to save assignment', 'error');
             closeModal();
         },
-        onError: (err) => showToast(err.response?.data?.message || 'Failed to save assignment', 'error'),
     });
 
     const deleteMutation = useMutation({
-        mutationFn: (id) => api.delete(`/assignments/${id}`),
-        onSuccess: () => {
-            queryClient.invalidateQueries({ queryKey: ['assignments'] });
+        mutationFn: async (id) => {
+            const write = await _localWrite(() => deleteAssignmentOffline(id));
+            if (!write.ok) throw new Error('Could not delete locally — storage may be unavailable');
+            return { id, _local: true };
+        },
+        onSuccess: (result) => {
+            queryClient.setQueryData(['assignments'], (old) =>
+                old ? old.filter(a => a._id !== result.id) : []
+            );
+            closeModal();
+            showToast('Deleted — syncing in background', 'info');
+            triggerSync();
+        },
+        onError: (err) => {
+            showToast(err.message || 'Failed to delete assignment', 'error');
             closeModal();
         },
-        onError: (err) => showToast(err.response?.data?.message || 'Failed to delete assignment', 'error'),
     });
 
     // ── Drag Handlers ──

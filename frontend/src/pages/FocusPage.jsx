@@ -6,6 +6,10 @@ import {
 } from 'lucide-react';
 import api from '../lib/api';
 import { useToast } from '../components/common/Toast';
+import { saveTaskOffline, deleteTaskOffline, tempId } from '../lib/offlineHelpers';
+import { triggerSync } from '../lib/syncManager';
+import { offlineQuery } from '../lib/offlineQuery';
+import db from '../lib/db';
 
 export default function FocusPage() {
     const queryClient = useQueryClient();
@@ -14,28 +18,78 @@ export default function FocusPage() {
     // ─── Query / Mutation ────────────────────────────────────────────────────
     const { data: tasks = [], isLoading } = useQuery({
         queryKey: ['tasks'],
-        queryFn: () => api.get('/tasks').then(r => r.data.tasks || r.data),
+        queryFn: offlineQuery('/tasks', db.tasks, r => r.data.tasks || r.data),
     });
 
+    // ── Local-first mutation helpers ───────────────────────────────────────────────
+    //
+    // Strategy (FIX 1–4):
+    //  1. Write to Dexie FIRST — this is instant and guaranteed.
+    //  2. Resolve the mutation immediately with local data — UI never waits for network.
+    //  3. Call triggerSync() — if online, sync fires in background; if offline, the
+    //     window.online listener will pick it up when connectivity is restored.
+    //  4. navigator.onLine is NOT used to gate anything — we trust the sync queue.
+    //
+    // The 4 s timeout on the Dexie write ensures the UI is NEVER frozen even if
+    // IndexedDB is blocked (version upgrade, browser quirk, DevTools offline mode).
+    // If the timeout fires, we warn the user instead of silently faking success.
+
+    const _localWrite = (fn) =>
+        Promise.race([
+            fn().then(() => ({ ok: true })),
+            new Promise(resolve => setTimeout(() => resolve({ ok: false, timedOut: true }), 4000)),
+        ]);
+
     const addMutation = useMutation({
-        mutationFn: (data) => api.post('/tasks', data),
-        onSuccess: () => {
-            queryClient.invalidateQueries({ queryKey: ['tasks'] });
+        mutationFn: async (data) => {
+            const cid = tempId();
+            const write = await _localWrite(() => saveTaskOffline(data, cid));
+            if (!write.ok) throw new Error('Could not save locally — storage may be unavailable');
+            // Resolve immediately with local data — sync runs in background
+            return { ...data, _id: cid, completed: false, _local: true };
+        },
+        onSuccess: (result) => {
+            queryClient.setQueryData(['tasks'], (old) =>
+                old ? [result, ...old] : [result]
+            );
+            showToast('Task saved — syncing in background', 'info');
+            closeAddModal();
+            triggerSync(); // non-blocking background upload
+        },
+        onError: (err) => {
+            showToast(err.message || 'Failed to save task', 'error');
             closeAddModal();
         },
-        onError: (err) => showToast(err.response?.data?.message || 'Failed to add task', 'error'),
     });
 
     const updateMutation = useMutation({
-        mutationFn: ({ id, data }) => api.put(`/tasks/${id}`, data),
-        onSuccess: () => queryClient.invalidateQueries({ queryKey: ['tasks'] }),
-        onError: (err) => showToast(err.response?.data?.message || 'Failed to update task', 'error'),
+        mutationFn: async ({ id, data }) => {
+            const write = await _localWrite(() => saveTaskOffline({ ...data, _id: id }));
+            if (!write.ok) throw new Error('Could not save locally — storage may be unavailable');
+            return { ...data, _id: id, _local: true };
+        },
+        onSuccess: (result) => {
+            queryClient.setQueryData(['tasks'], (old) =>
+                old ? old.map(t => t._id === result._id ? { ...t, ...result } : t) : []
+            );
+            triggerSync();
+        },
+        onError: (err) => showToast(err.message || 'Failed to update task', 'error'),
     });
 
     const deleteMutation = useMutation({
-        mutationFn: (id) => api.delete(`/tasks/${id}`),
-        onSuccess: () => queryClient.invalidateQueries({ queryKey: ['tasks'] }),
-        onError: (err) => showToast(err.response?.data?.message || 'Failed to delete task', 'error'),
+        mutationFn: async (id) => {
+            const write = await _localWrite(() => deleteTaskOffline(id));
+            if (!write.ok) throw new Error('Could not delete locally — storage may be unavailable');
+            return { id, _local: true };
+        },
+        onSuccess: (result) => {
+            queryClient.setQueryData(['tasks'], (old) =>
+                old ? old.filter(t => t._id !== result.id) : []
+            );
+            triggerSync();
+        },
+        onError: (err) => showToast(err.message || 'Failed to delete task', 'error'),
     });
 
     // ─── Local State ─────────────────────────────────────────────────────────

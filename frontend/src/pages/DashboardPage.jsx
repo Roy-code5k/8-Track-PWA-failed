@@ -6,6 +6,10 @@ import api from '../lib/api';
 import { format, isToday, isFuture, parseISO, differenceInDays, differenceInHours, isSameDay, subDays, startOfToday } from 'date-fns';
 import { Plus, Calendar, ArrowRight, Loader2, ChevronDown, ChevronUp } from 'lucide-react';
 import { useToast } from '../components/common/Toast';
+import { markAttendanceOffline } from '../lib/offlineHelpers';
+import { triggerSync } from '../lib/syncManager';
+import { offlineQuery } from '../lib/offlineQuery';
+import db from '../lib/db';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 function getGreeting() {
@@ -293,44 +297,50 @@ export default function DashboardPage() {
 
     const { data: subjects = [], isLoading } = useQuery({
         queryKey: ['subjects'],
-        queryFn: () => api.get('/subjects').then(r => r.data.subjects || r.data),
+        queryFn: offlineQuery('/subjects', db.subjects, r => r.data.subjects || r.data),
         retry: 1,
     });
 
     const { data: assignments = [] } = useQuery({
         queryKey: ['assignments'],
-        queryFn: () => api.get('/assignments').then(r => r.data.assignments || r.data),
+        queryFn: offlineQuery('/assignments', db.assignments, r => r.data.assignments || r.data),
     });
 
     const { data: tasks = [] } = useQuery({
         queryKey: ['tasks'],
-        queryFn: () => api.get('/tasks').then(r => r.data.tasks || r.data),
+        queryFn: offlineQuery('/tasks', db.tasks, r => r.data.tasks || r.data),
     });
 
     const { data: scheduleData, isLoading: scheduleLoading } = useQuery({
         queryKey: ['schedule'],
-        queryFn: () => api.get('/schedule').then(r => r.data.schedule),
+        queryFn: offlineQuery('/schedule', db.schedule, r => r.data.schedule),
+        staleTime: 60_000, 
     });
 
     const { data: attendanceHistory = [] } = useQuery({
         queryKey: ['global-attendance'],
-        queryFn: () => api.get('/attendance').then(r => r.data.history || r.data),
+        queryFn: offlineQuery('/attendance', db.attendance, r => r.data.history || r.data),
     });
 
     const { data: exams = [] } = useQuery({
         queryKey: ['exams'],
-        queryFn: () => api.get('/exams').then(r => r.data.exams || r.data),
+        queryFn: offlineQuery('/exams', db.exams, r => r.data.exams || r.data),
     });
 
     const markMutation = useMutation({
-        mutationFn: ({ subjectId, status }) =>
-            api.post('/attendance/mark', { subjectId, status, date: new Date().toISOString() }),
+        mutationFn: async ({ subjectId, status }) => {
+            const record = { subjectId, status, date: new Date().toISOString() };
+            // Always write locally first — resolves immediately regardless of network
+            await markAttendanceOffline(record);
+            return { _local: true };
+        },
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: ['subjects'] });
             queryClient.invalidateQueries({ queryKey: ['global-attendance'] });
             queryClient.invalidateQueries({ queryKey: ['notifications'] });
+            triggerSync();
         },
-        onError: (err) => showToast(err.response?.data?.message || 'Failed to mark attendance', 'error'),
+        onError: (err) => showToast(err.message || 'Failed to mark attendance', 'error'),
     });
 
     const currentStreak = useMemo(() => calculateStreak(attendanceHistory), [attendanceHistory]);

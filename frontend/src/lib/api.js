@@ -4,12 +4,43 @@ import { useAuthStore } from '../store/authStore';
 const api = axios.create({
     baseURL: import.meta.env.VITE_API_URL || 'http://localhost:5000/api',
     withCredentials: true, // Send HttpOnly cookie with every request
+    timeout: 12000,        // 12 s — prevents infinite "Saving..." when server is unreachable
 });
 
-// Attach access token to every request
-api.interceptors.request.use((config) => {
-    const accessToken = useAuthStore.getState().accessToken;
-    if (accessToken) {
+let initialRefreshPromise = null;
+
+// Attach access token to every request.
+// If the page just reloaded (isAuthenticated is true but accessToken is null),
+// fetch the refresh token BEFORE sending the request to avoid 401 Console Errors.
+api.interceptors.request.use(async (config) => {
+    const { accessToken, isAuthenticated } = useAuthStore.getState();
+
+    // Avoid intercepting Auth routes
+    if (isAuthenticated && !accessToken && !config.url.includes('/auth/')) {
+        if (!initialRefreshPromise) {
+            const refreshUrl = `${import.meta.env.VITE_API_URL || 'http://localhost:5000/api'}/auth/refresh`;
+            initialRefreshPromise = axios
+                .post(refreshUrl, {}, { withCredentials: true })
+                .then(({ data }) => {
+                    useAuthStore.getState().setAccessToken(data.accessToken);
+                    return data.accessToken;
+                })
+                .catch((err) => {
+                    useAuthStore.getState().logout();
+                    window.location.href = '/auth';
+                    throw err;
+                })
+                .finally(() => {
+                    initialRefreshPromise = null;
+                });
+        }
+        try {
+            const token = await initialRefreshPromise;
+            config.headers.Authorization = `Bearer ${token}`;
+        } catch {
+            // Already handled
+        }
+    } else if (accessToken) {
         config.headers.Authorization = `Bearer ${accessToken}`;
     }
     return config;

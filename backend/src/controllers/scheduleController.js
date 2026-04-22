@@ -58,21 +58,37 @@ const getSchedule = async (req, res, next) => {
         const userId = req.user._id;
         const weekOf = getActiveWeekOf();
 
-        const upserts = DAYS.map(day =>
-            Schedule.findOneAndUpdate(
-                { userId, day, weekOf },
-                { $setOnInsert: { userId, day, weekOf, isHoliday: false, slots: [] } },
-                { upsert: true, new: true }
-            )
-        );
-        const docs = await Promise.all(upserts);
-        docs.sort((a, b) => DAYS.indexOf(a.day) - DAYS.indexOf(b.day));
+        // Run upserts sequentially, not concurrently.
+        // Concurrent Promise.all upserts on the same unique index (userId+day+weekOf)
+        // cause E11000 duplicate-key errors when multiple requests arrive at the same
+        // time (e.g. Dashboard + Progress + Subjects all fetch /schedule on page load).
+        const docs = [];
+        for (const day of DAYS) {
+            try {
+                const doc = await Schedule.findOneAndUpdate(
+                    { userId, day, weekOf },
+                    { $setOnInsert: { userId, day, weekOf, isHoliday: false, slots: [] } },
+                    { upsert: true, new: true }
+                );
+                docs.push(doc);
+            } catch (upsertErr) {
+                // E11000: another concurrent request already inserted this doc — just read it
+                if (upsertErr.code === 11000) {
+                    const existing = await Schedule.findOne({ userId, day, weekOf });
+                    if (existing) docs.push(existing);
+                } else {
+                    throw upsertErr;
+                }
+            }
+        }
 
+        docs.sort((a, b) => DAYS.indexOf(a.day) - DAYS.indexOf(b.day));
         res.json({ schedule: docs });
     } catch (err) {
         next(err);
     }
 };
+
 
 // POST /api/schedule/:day/slots – add a slot to a day (current active week only)
 const addSlot = async (req, res, next) => {

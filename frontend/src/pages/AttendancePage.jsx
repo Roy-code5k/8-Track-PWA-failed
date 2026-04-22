@@ -9,6 +9,10 @@ import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameMonth, isSam
 import api from '../lib/api';
 import { useState } from 'react';
 import { useToast } from '../components/common/Toast';
+import { markAttendanceOffline } from '../lib/offlineHelpers';
+import { triggerSync } from '../lib/syncManager';
+import { offlineQuery } from '../lib/offlineQuery';
+import db from '../lib/db';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 const STATUS_STYLE = {
@@ -27,16 +31,23 @@ export default function AttendancePage() {
     // ── Queries ──
     const { data, isLoading } = useQuery({
         queryKey: ['attendance', subjectId],
-        queryFn: () => api.get(`/attendance/${subjectId}`).then(r => r.data),
+        queryFn: offlineQuery(`/attendance/${subjectId}`, db.attendance, r => r.data),
     });
 
     const markMutation = useMutation({
-        mutationFn: (status) => api.post('/attendance', { subjectId, status, date: new Date().toISOString() }),
-        onSuccess: () => {
-             queryClient.invalidateQueries({ queryKey: ['attendance', subjectId] });
-             queryClient.invalidateQueries({ queryKey: ['subjects'] });
+        mutationFn: async (status) => {
+            const record = { subjectId, status, date: new Date().toISOString() };
+            // Always write locally first — resolves immediately regardless of network
+            await markAttendanceOffline(record);
+            return { _local: true, status };
         },
-        onError: (err) => showToast(err.response?.data?.message || 'Failed to mark attendance', 'error'),
+        onSuccess: () => {
+            // Optimistically refresh local cache, then trigger background sync
+            queryClient.invalidateQueries({ queryKey: ['attendance', subjectId] });
+            queryClient.invalidateQueries({ queryKey: ['subjects'] });
+            triggerSync();
+        },
+        onError: (err) => showToast(err.message || 'Failed to mark attendance', 'error'),
     });
 
     const { history = [], subject = {}, prediction = {} } = data || {};

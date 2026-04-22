@@ -154,6 +154,7 @@ function WeeklySchedule({ subjects = [] }) {
     const { data, isLoading } = useQuery({
         queryKey: ['schedule'],
         queryFn: () => api.get('/schedule').then(r => r.data.schedule),
+        staleTime: 60_000,
     });
 
     const addSlotMutation = useMutation({

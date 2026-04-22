@@ -310,6 +310,7 @@ export default function ProgressPage() {
     const { data: scheduleData = [] } = useQuery({
         queryKey: ['schedule'],
         queryFn: () => api.get('/schedule').then(r => r.data.schedule || []),
+        staleTime: 60_000,
     });
 
     // ── Historical schedule for the heatmap (long-term fix) ──────────────────
