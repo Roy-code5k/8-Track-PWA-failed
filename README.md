@@ -1,3 +1,5 @@
+This is the 8-Track project that failed the PWA feature.
+
 # 8Track ♾️ 
 
 8Track is a unified academic management Progressive Web App (PWA) for college students. It provides predictive attendance tracking, assignment management, offline support, and performance analytics to organize your academic journey safely and securely.
