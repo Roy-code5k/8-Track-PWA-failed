@@ -1,4 +1,4 @@
-This is the 8-Track project that failed the PWA feature.
+This is the 8-Track project with a failed the PWA feature. But we wil be back on it very soon.
 
 # 8Track ♾️ 
 
